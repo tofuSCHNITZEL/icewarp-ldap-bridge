@@ -1,13 +1,80 @@
 package icewarp
 
 import (
+	"context"
 	"encoding/xml"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestNewClientRequiresHTTPS(t *testing.T) {
+	for _, endpoint := range []string{
+		"http://icewarp/icewarpapi/",
+		"https:///icewarpapi/",
+		"https://user:password@icewarp/icewarpapi/",
+		"://invalid",
+	} {
+		t.Run(endpoint, func(t *testing.T) {
+			if _, err := NewClient(endpoint, "admin@x", "pw"); err == nil {
+				t.Fatalf("accepted insecure or invalid endpoint %q", endpoint)
+			}
+		})
+	}
+	if _, err := NewClient("https://icewarp/icewarpapi/", "admin@x", "pw"); err != nil {
+		t.Fatalf("rejected HTTPS endpoint: %v", err)
+	}
+}
+
+func TestHTTPSCertificateValidation(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<iq sid="session"><query><result>1</result></query></iq>`))
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, "admin@x", "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Authenticate(context.Background()); err == nil {
+		t.Fatal("accepted an untrusted certificate")
+	}
+
+	client.http.Transport = server.Client().Transport
+	if err := client.Authenticate(context.Background()); err != nil {
+		t.Fatalf("request with trusted certificate failed: %v", err)
+	}
+}
+
+func TestHTTPSRedirectRejected(t *testing.T) {
+	var received atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		received.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, "admin@x", "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.http.Transport = server.Client().Transport
+	if err := client.Authenticate(context.Background()); err == nil {
+		t.Fatal("followed redirect")
+	}
+	if got := received.Load(); got != 0 {
+		t.Fatalf("sent credentials to redirect target %d times", got)
+	}
+}
 
 // TestAccountCardRoundTrip decodes a real a_vcard response, edits one name
 // field, and re-marshals it — verifying the structured name is read/written and
@@ -69,7 +136,10 @@ func TestRedactPasswords(t *testing.T) {
 
 func TestIntrospectWritesRedactedFile(t *testing.T) {
 	dir := t.TempDir()
-	c := NewClient("http://x/", "admin@x", "pw", WithIntrospection(dir))
+	c, err := NewClient("https://x/", "admin@x", "pw", WithIntrospection(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	ts := time.Date(2026, 6, 21, 13, 55, 16, 0, time.UTC)
 	c.introspect(ts, "authenticate", "req", []byte(`<password>topsecret</password>`))
@@ -96,8 +166,11 @@ func TestIntrospectWritesRedactedFile(t *testing.T) {
 
 func TestIntrospectDisabledByDefault(t *testing.T) {
 	dir := t.TempDir()
-	c := NewClient("http://x/", "admin@x", "pw") // no WithIntrospection
-	c.introspectDir = ""                         // explicit: disabled
+	c, err := NewClient("https://x/", "admin@x", "pw") // no WithIntrospection
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.introspectDir = "" // explicit: disabled
 	c.introspect(time.Now(), "authenticate", "req", []byte("x"))
 
 	entries, _ := os.ReadDir(dir)

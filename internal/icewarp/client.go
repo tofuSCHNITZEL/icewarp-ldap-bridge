@@ -16,6 +16,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -94,9 +95,12 @@ func WithIntrospection(dir string) Option {
 	return func(c *Client) { c.introspectDir = dir }
 }
 
-// NewClient returns a client for endpoint (e.g.
-// "http://icewarp:80/icewarpapi/") authenticating as email/password.
-func NewClient(endpoint, email, password string, opts ...Option) *Client {
+// NewClient returns a client for an HTTPS endpoint authenticating as email/password.
+func NewClient(endpoint, email, password string, opts ...Option) (*Client, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+		return nil, errors.New("icewarp: endpoint must be an HTTPS URL with a host and no userinfo")
+	}
 	c := &Client{
 		endpoint: endpoint,
 		email:    email,
@@ -104,7 +108,12 @@ func NewClient(endpoint, email, password string, opts ...Option) *Client {
 		// Timeout is longer than the largest repo-level context timeout (repoBindTimeout=90s)
 		// so the context always fires first; this is defense-in-depth for callers that
 		// forget a deadline.
-		http:   &http.Client{Timeout: 120 * time.Second},
+		http: &http.Client{
+			Timeout: 120 * time.Second,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return errors.New("icewarp: redirects are not allowed")
+			},
+		},
 		logger: slog.New(slog.DiscardHandler),
 	}
 	for _, opt := range opts {
@@ -116,7 +125,7 @@ func NewClient(endpoint, email, password string, opts ...Option) *Client {
 			c.introspectDir = ""
 		}
 	}
-	return c
+	return c, nil
 }
 
 // call sends one command and decodes the <result> payload into result (which

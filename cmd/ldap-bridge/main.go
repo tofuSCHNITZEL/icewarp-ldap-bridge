@@ -25,7 +25,7 @@ import (
 // (via usage). ICEWARP_ADMIN_EMAIL has no static default — it derives from
 // ICEWARP_DOMAIN in buildRepository — and INTROSPECT_ICEWARP is off when empty.
 var envVars = []struct{ name, def, desc string }{
-	{"ICEWARP_URL", "http://icewarp:80/icewarpapi/", "IceWarp admin RPC endpoint"},
+	{"ICEWARP_URL", "https://icewarp/icewarpapi/", "IceWarp admin RPC HTTPS endpoint"},
 	{"ICEWARP_DOMAIN", "icewarp.local", "mail domain"},
 	{"ICEWARP_ADMIN_EMAIL", "", "service account, must be an IceWarp admin (default: admin@$ICEWARP_DOMAIN)"},
 	{"ICEWARP_ADMIN_PASSWORD", "", "service account password (required; no default — set it, e.g. via .env)"},
@@ -34,13 +34,14 @@ var envVars = []struct{ name, def, desc string }{
 	{"LDAP_GROUP_BASE_DN", "ou=groups,dc=icewarp,dc=local", "serve groups as LDAP entries under this DN and add memberOf to users (Keycloak Group mapper); empty disables it"},
 	{"LDAP_GROUP_INCLUDE_MAILING_LISTS", "", "include IceWarp mailing lists (accounttype 1) as LDAP groups alongside groups (accounttype 7); off when empty"},
 	{"LDAP_ALLOW_ANONYMOUS_READS", "", "serve searches on connections without a bind (anonymous read access); off when empty"},
+	{"LDAP_WRITE_BIND_DN", "", "Keycloak service account DN authorized to write; empty disables writes"},
 	{"CACHE_REFRESH_INTERVAL", "10m", "how often the cached directory snapshot is refreshed (Go duration); 0 or off serves every read from IceWarp"},
 	{"LOG_LEVEL", "info", "log level: debug | info | warn | error"},
 	{"INTROSPECT_ICEWARP", "", "dir (or a truthy value) to dump raw IceWarp RPC bodies; off when empty"},
 }
 
 func main() {
-	addr := flag.String("addr", ":3389", "address to listen on")
+	addr := flag.String("addr", ":3389", "address to listen on (use 127.0.0.1:3389 for IPv4 localhost only)")
 	useMemory := flag.Bool("use-in-memory-dummy", false, "use the in-memory dummy backend instead of IceWarp")
 	flag.Usage = usage
 	flag.Parse()
@@ -54,6 +55,7 @@ func main() {
 		GroupBaseDN:         optionalEnv("LDAP_GROUP_BASE_DN"),
 		IncludeMailingLists: truthy(env("LDAP_GROUP_INCLUDE_MAILING_LISTS")),
 		AllowAnonymousReads: truthy(env("LDAP_ALLOW_ANONYMOUS_READS")),
+		WriteBindDN:         env("LDAP_WRITE_BIND_DN"),
 	}
 	if schema.AllowAnonymousReads {
 		logger.Info("anonymous reads: enabled, searches are served without a bind")
@@ -71,6 +73,11 @@ func main() {
 	if err != nil {
 		logger.Error("create server", "err", err)
 		os.Exit(1)
+	}
+	if schema.WriteBindDN != "" {
+		logger.Warn("LDAP writes enabled", "bind_dn", schema.WriteBindDN)
+	} else {
+		logger.Info("LDAP writes disabled")
 	}
 
 	go func() {
@@ -117,7 +124,11 @@ func buildRepository(ctx context.Context, useMemory bool, logger *slog.Logger) u
 		opts = append(opts, icewarp.WithIntrospection(dir))
 		logger.Info("icewarp introspection enabled", "dir", dir)
 	}
-	client := icewarp.NewClient(endpoint, adminEmail, adminPassword, opts...)
+	client, err := icewarp.NewClient(endpoint, adminEmail, adminPassword, opts...)
+	if err != nil {
+		logger.Error("invalid IceWarp configuration", "err", err)
+		os.Exit(1)
+	}
 	logger.Info("backend: IceWarp", "url", endpoint, "domain", domain)
 	repoOpts := []icewarp.RepositoryOption{}
 	if truthy(env("LDAP_GROUP_INCLUDE_MAILING_LISTS")) {

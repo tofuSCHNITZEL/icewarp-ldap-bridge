@@ -3,7 +3,7 @@
 Bridges Keycloak's LDAP User Federation to the IceWarp admin RPC API, so Keycloak
 can use IceWarp as its identity source. The bridge speaks LDAP to clients
 (bind/search/add/modify/delete) and translates each request into IceWarp account
-operations.
+operations. LDAP writes are disabled by default.
 
 ## Setup
 
@@ -16,7 +16,12 @@ go build -o bin/ldap-bridge ./cmd/ldap-bridge
 
 # or run directly
 go run ./cmd/ldap-bridge -addr :3391   # custom listen address
+go run ./cmd/ldap-bridge -addr 127.0.0.1:3389 # IPv4 localhost only
 ```
+
+The LDAP listener does not use TLS. Bind it to localhost when Keycloak shares
+the same network namespace, or restrict access to a trusted network. Localhost
+does not protect against other local processes and is separate per container.
 
 `scripts/run-bridge.sh` wraps this: it loads `.env`, prints the effective
 (non-secret) config, and starts the bridge.
@@ -71,7 +76,7 @@ Alternatively, skip the env file by removing `EnvironmentFile=` and set the vari
 special characters):
 
 ```ini
-Environment=ICEWARP_URL=http://icewarp:80/icewarpapi/
+Environment=ICEWARP_URL=https://icewarp/icewarpapi/
 Environment=ICEWARP_DOMAIN=icewarp.local
 Environment=ICEWARP_ADMIN_EMAIL=admin@icewarp.local
 Environment=ICEWARP_ADMIN_PASSWORD=changeme
@@ -90,12 +95,13 @@ journalctl -u ldap-bridge -f   # follow logs
 
 ### Configuration
 
-The IceWarp backend is configured via environment variables (defaults target the
-dev stack):
+The IceWarp backend is configured via environment variables. Its API endpoint
+must use HTTPS with a certificate trusted by the bridge's operating system.
+HTTP and redirects are rejected.
 
 | Variable                           | Default                         | Notes                                                                                              |
 | ---------------------------------- | ------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `ICEWARP_URL`                      | `http://icewarp:80/icewarpapi/` | admin RPC endpoint                                                                                 |
+| `ICEWARP_URL`                      | `https://icewarp/icewarpapi/`   | admin RPC HTTPS endpoint                                                                           |
 | `ICEWARP_DOMAIN`                   | `icewarp.local`                 | mail domain                                                                                        |
 | `ICEWARP_ADMIN_EMAIL`              | `admin@<ICEWARP_DOMAIN>`        | service account; must be an IceWarp **admin**                                                      |
 | `ICEWARP_ADMIN_PASSWORD`           | _(required)_                    | no default; set it (the dev value is in `.env.example`)                                            |
@@ -104,12 +110,21 @@ dev stack):
 | `LDAP_GROUP_BASE_DN`               | `ou=groups,dc=icewarp,dc=local` | serve groups as LDAP entries + add `memberOf` to users (Keycloak Group mapper); empty disables it  |
 | `LDAP_GROUP_INCLUDE_MAILING_LISTS` | _(off)_                         | also expose IceWarp mailing lists (accounttype 1) as LDAP groups, alongside groups (accounttype 7) |
 | `LDAP_ALLOW_ANONYMOUS_READS`       | _(off)_                         | serve searches on connections without a bind (anonymous read access)                               |
+| `LDAP_WRITE_BIND_DN`               | _(off)_                         | Keycloak's LDAP service-account DN; empty disables writes                                          |
 | `CACHE_REFRESH_INTERVAL`           | `10m`                           | how often the cached directory snapshot is refreshed; `0`/`off` serves every read from IceWarp     |
 | `LOG_LEVEL`                        | `info`                          | `debug` \| `info` \| `warn` \| `error`                                                             |
 | `INTROSPECT_ICEWARP`               | _(off)_                         | a dir (or truthy) dumps raw IceWarp request/response bodies to disk                                |
 
 Logging is `log/slog` to stderr. At `debug` the server logs one line per incoming
 LDAP request and one per outgoing IceWarp RPC call.
+
+**LDAP writes.** Add, modify and delete requests are rejected by default. To
+enable Keycloak write-back, set `LDAP_WRITE_BIND_DN` to Keycloak's configured
+LDAP bind DN, for example
+`uid=admin,ou=people,dc=icewarp,dc=local`. The account must successfully bind
+before it can write; other accounts cannot write. Startup fails if writes are
+configured with an invalid user DN. Restrict access to the listener and protect
+the service-account credentials: the bridge does not provide LDAP TLS.
 
 **Cached directory snapshot.** The IceWarp API is slow and an LDAP subtree search
 would otherwise cost one call per user, so the bridge keeps the whole directory
@@ -144,8 +159,9 @@ the connection drops and the edit is lost. The `entryUUID` (the federation link)
 is unaffected, so the toggle doesn't re-link existing users.
 
 Each entry carries these attributes (lower-cased on the wire). The name parts come
-from the IceWarp `a_vcard` contact card and are **read/write** — in Keycloak, add
-a _User Attribute LDAP mapper_ for whichever you want; the rest are ignored.
+from the IceWarp `a_vcard` contact card and can be written when LDAP writes are
+enabled — in Keycloak, add a _User Attribute LDAP mapper_ for whichever you want;
+the rest are ignored.
 Optional attributes appear only when the source field is non-empty. The optional
 name parts use the IceWarp field names (`middlename`/`nickname`/`suffix`) rather
 than near-equivalent inetOrgPerson attributes, so each mapper is a 1:1 pass-through;
@@ -246,6 +262,11 @@ Local dev stack via Docker Compose: Postgres, Keycloak, IceWarp, and OpenLDAP.
    docker compose up -d
    ```
 
+The bridge and IceWarp client tests require an HTTPS endpoint with a certificate
+trusted by the environment running them. Configure IceWarp (or a TLS proxy)
+accordingly and set `ICEWARP_URL` to the certificate's hostname; the dev stack
+does not automatically provision a trusted certificate.
+
 ### Services
 
 | Service  | URL / Port            | Credentials                              |
@@ -326,8 +347,9 @@ root).
 
 ```bash
 # against the bridge with the in-memory backend (seeded admin / "password");
-# no live IceWarp needed
-go run ./cmd/ldap-bridge --use-in-memory-dummy &
+# no live IceWarp needed; CRUD tests require the writer to be enabled
+LDAP_WRITE_BIND_DN=uid=admin,ou=people,dc=icewarp,dc=local \
+  go run ./cmd/ldap-bridge --use-in-memory-dummy &
 LDAP_E2E_URL=ldap://localhost:3389 \
   LDAP_E2E_ADMIN_DN=uid=admin,ou=people,dc=icewarp,dc=local \
   LDAP_E2E_ADMIN_PASSWORD=password \
@@ -337,7 +359,8 @@ LDAP_E2E_URL=ldap://localhost:3389 \
 # account — the wrong-password test hits IceWarp's ~25-30s tarpit). Load the
 # dev credentials from .env first so the bridge and the bind share them:
 set -a; source .env; set +a
-go run ./cmd/ldap-bridge &
+LDAP_WRITE_BIND_DN=uid=admin,ou=people,dc=icewarp,dc=local \
+  go run ./cmd/ldap-bridge &
 LDAP_E2E_URL=ldap://localhost:3389 \
   LDAP_E2E_ADMIN_DN=uid=admin,ou=people,dc=icewarp,dc=local \
   LDAP_E2E_ADMIN_PASSWORD="$ICEWARP_ADMIN_PASSWORD" \
@@ -353,9 +376,9 @@ LDAP_E2E_URL=ldap://ldap:389 \
 #### 3. IceWarp client e2e — `internal/icewarp/`, tag `e2e_icewarp`
 
 Exercises the IceWarp admin RPC client directly against a live IceWarp instance
-(auth, account CRUD, the `a_vcard` name round-trip). Connection defaults target
-the dev stack (reachable as `icewarp:80` from the devcontainer), but the admin
-password has no default — load it from `.env` (the suite skips if it's unset).
+(auth, account CRUD, the `a_vcard` name round-trip). Configure a trusted HTTPS
+endpoint first. The admin password has no default — load it from `.env` (the
+suite skips if it's unset).
 Override any of these via `ICEWARP_*`.
 
 ```bash

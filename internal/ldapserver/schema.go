@@ -44,6 +44,10 @@ type Schema struct {
 	// password validation) is unaffected. Off by default, since it exposes the
 	// directory to any client that can reach the port.
 	AllowAnonymousReads bool
+
+	// WriteBindDN identifies the account permitted to make changes.
+	// An empty value disables writes.
+	WriteBindDN string
 }
 
 // userObjectClasses is the objectClass set every presented user carries.

@@ -24,8 +24,8 @@ reverse-engineer.
 ## 1. Transport & envelope
 
 - **Endpoint:** `POST /icewarpapi/`
-  - Host dev stack: `http://localhost:8081/icewarpapi/`
-  - From the devcontainer (compose network): `http://icewarp:80/icewarpapi/`
+  - The bridge requires HTTPS with a trusted certificate and does not follow redirects.
+  - The original dev-stack probes used HTTP; configure HTTPS before using the bridge or client tests.
 - **Request header:** `Content-Type: text/xml` (UTF-8). The response comes back
   as `application/xml`.
 - **Request body:**

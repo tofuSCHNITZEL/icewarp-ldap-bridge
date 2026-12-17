@@ -150,7 +150,9 @@ func TestBindEmailAsUID(t *testing.T) {
 func TestModifyCNUpdatesFileas(t *testing.T) {
 	repo := memory.New()
 	repo.Seed(users.User{Username: "johndoe", Email: "johndoe@icewarp.local", Fileas: "John Doe", Password: "secret"})
-	addr := startServer(t, repo)
+	addr := startServerSchema(t, repo, Schema{
+		BaseUserDN: testBaseDN, WriteBindDN: "uid=johndoe," + testBaseDN,
+	})
 
 	conn := dial(t, addr)
 	if err := conn.Bind("uid=johndoe,"+testBaseDN, "secret"); err != nil {
@@ -169,6 +171,145 @@ func TestModifyCNUpdatesFileas(t *testing.T) {
 	}
 	if u.Fileas != "Johnny D" {
 		t.Fatalf("cn change not persisted: Fileas=%q, want %q", u.Fileas, "Johnny D")
+	}
+}
+
+func TestWriteAuthorization(t *testing.T) {
+	tests := []struct {
+		name        string
+		writeBindDN string
+		bindUser    string
+		wantAllowed bool
+	}{
+		{name: "disabled", bindUser: "admin"},
+		{name: "enabled non-writer", writeBindDN: "uid=admin," + testBaseDN, bindUser: "alice"},
+		{name: "enabled writer", writeBindDN: "uid=admin," + testBaseDN, bindUser: "admin", wantAllowed: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := memory.New()
+			repo.Seed(users.User{Username: "admin", Password: "secret"})
+			repo.Seed(users.User{Username: "alice", Password: "secret"})
+			repo.Seed(users.User{Username: "victim", Fileas: "Original", Password: "secret"})
+			addr := startServerSchema(t, repo, Schema{
+				BaseUserDN: testBaseDN, WriteBindDN: tt.writeBindDN,
+			})
+			conn := dial(t, addr)
+			if err := conn.Bind("uid="+tt.bindUser+","+testBaseDN, "secret"); err != nil {
+				t.Fatal(err)
+			}
+			add := ldap.NewAddRequest("uid=newuser,"+testBaseDN, nil)
+			add.Attribute("cn", []string{"New User"})
+			modify := ldap.NewModifyRequest("uid=victim,"+testBaseDN, nil)
+			modify.Replace("cn", []string{"Changed"})
+			operations := []struct {
+				name string
+				run  func() error
+			}{
+				{"add", func() error { return conn.Add(add) }},
+				{"modify", func() error { return conn.Modify(modify) }},
+				{"delete", func() error { return conn.Del(ldap.NewDelRequest("uid=victim,"+testBaseDN, nil)) }},
+			}
+			for _, op := range operations {
+				err := op.run()
+				if tt.wantAllowed && err != nil {
+					t.Errorf("%s denied: %v", op.name, err)
+				} else if !tt.wantAllowed && !ldap.IsErrorWithCode(err, ldap.LDAPResultInsufficientAccessRights) {
+					t.Errorf("%s error = %v, want insufficient access", op.name, err)
+				}
+			}
+			if !tt.wantAllowed {
+				victim, err := repo.Get(context.Background(), "victim")
+				if err != nil || victim.Fileas != "Original" {
+					t.Errorf("denied operations changed victim: %+v, %v", victim, err)
+				}
+				if _, err := repo.Get(context.Background(), "newuser"); !errors.Is(err, users.ErrNotFound) {
+					t.Errorf("denied add created a user: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestWriteConfigurationRequiresValidBindDN(t *testing.T) {
+	for _, dn := range []string{" ", "uid=admin,ou=other,dc=icewarp,dc=local", "cn=admin," + testBaseDN} {
+		_, err := New(memory.New(), Schema{BaseUserDN: testBaseDN, WriteBindDN: dn}, nil)
+		if err == nil {
+			t.Errorf("accepted invalid write bind DN %q", dn)
+		}
+	}
+}
+
+func TestRebindClearsAuthorization(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		rebind func(*ldap.Conn) error
+	}{
+		{"failed", func(c *ldap.Conn) error { return c.Bind("uid=admin,"+testBaseDN, "wrong") }},
+		{"anonymous", func(c *ldap.Conn) error { return emptyPasswordBind(c, "") }},
+		{"empty password", func(c *ldap.Conn) error { return emptyPasswordBind(c, "uid=admin,"+testBaseDN) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := memory.New()
+			repo.Seed(users.User{Username: "admin", Password: "secret"})
+			addr := startServerSchema(t, repo, Schema{
+				BaseUserDN: testBaseDN, WriteBindDN: "uid=admin," + testBaseDN,
+			})
+			conn := dial(t, addr)
+			if err := conn.Bind("uid=admin,"+testBaseDN, "secret"); err != nil {
+				t.Fatal(err)
+			}
+			err := tc.rebind(conn)
+			if (tc.name == "anonymous") != (err == nil) {
+				t.Fatalf("rebind error: %v", err)
+			}
+			req := ldap.NewModifyRequest("uid=admin,"+testBaseDN, nil)
+			req.Replace("cn", []string{"Changed"})
+			if err := conn.Modify(req); !ldap.IsErrorWithCode(err, ldap.LDAPResultInsufficientAccessRights) {
+				t.Errorf("modify after rebind: %v", err)
+			}
+			_, err = conn.Search(&ldap.SearchRequest{BaseDN: testBaseDN, Scope: ldap.ScopeWholeSubtree, Filter: "(uid=admin)"})
+			if !ldap.IsErrorWithCode(err, ldap.LDAPResultInsufficientAccessRights) {
+				t.Errorf("search after rebind: %v", err)
+			}
+		})
+	}
+}
+
+func TestRebindAsAnotherUserRemovesWriteAccess(t *testing.T) {
+	repo := memory.New()
+	repo.Seed(users.User{Username: "admin", Password: "secret"})
+	repo.Seed(users.User{Username: "alice", Password: "secret"})
+	addr := startServerSchema(t, repo, Schema{
+		BaseUserDN: testBaseDN, WriteBindDN: "uid=admin," + testBaseDN,
+	})
+	conn := dial(t, addr)
+	if err := conn.Bind("uid=admin,"+testBaseDN, "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Bind("uid=alice,"+testBaseDN, "secret"); err != nil {
+		t.Fatal(err)
+	}
+	req := ldap.NewModifyRequest("uid=admin,"+testBaseDN, nil)
+	req.Replace("userPassword", []string{"new-password"})
+	if err := conn.Modify(req); !ldap.IsErrorWithCode(err, ldap.LDAPResultInsufficientAccessRights) {
+		t.Fatalf("password change after rebind: %v", err)
+	}
+	if err := repo.Authenticate(context.Background(), "admin", "secret"); err != nil {
+		t.Fatalf("denied password change altered credentials: %v", err)
+	}
+}
+
+func TestOverlappingBindsCannotRestoreOldIdentity(t *testing.T) {
+	s := &Server{auth: make(map[int]bindState)}
+	if !s.beginBind(1, 1) || !s.beginBind(1, 2) {
+		t.Fatal("could not start binds")
+	}
+	if s.completeBind(1, 1, "admin") || s.isAuthed(1) {
+		t.Fatal("older bind restored authentication")
+	}
+	if !s.completeBind(1, 2, "alice") || s.beginBind(1, 1) {
+		t.Fatal("out-of-order bind replaced newer authentication")
 	}
 }
 

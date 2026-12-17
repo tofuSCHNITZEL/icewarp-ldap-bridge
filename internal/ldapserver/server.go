@@ -7,6 +7,7 @@ package ldapserver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -50,8 +51,14 @@ type Server struct {
 	logger *slog.Logger
 	server *gldap.Server
 
-	mu     sync.Mutex
-	authed map[int]struct{} // connection IDs that completed a successful bind
+	mu            sync.Mutex
+	auth          map[int]bindState
+	writeUsername string
+}
+
+type bindState struct {
+	requestID int
+	username  string
 }
 
 // New builds a Server presenting repo under schema. logger receives one debug
@@ -61,9 +68,16 @@ func New(repo users.Repository, schema Schema, logger *slog.Logger, opts ...glda
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	s := &Server{repo: repo, schema: schema, logger: logger, authed: make(map[int]struct{})}
+	s := &Server{repo: repo, schema: schema, logger: logger, auth: make(map[int]bindState)}
+	if schema.WriteBindDN != "" {
+		username, ok := schema.usernameFromDN(schema.WriteBindDN)
+		if !ok {
+			return nil, fmt.Errorf("LDAP writes require a valid write bind DN under %s", schema.BaseUserDN)
+		}
+		s.writeUsername = username
+	}
 
-	allOpts := append([]gldap.Option{gldap.WithOnClose(s.removeAuthed)}, opts...)
+	allOpts := append([]gldap.Option{gldap.WithOnClose(s.removeAuth)}, opts...)
 	gs, err := gldap.NewServer(allOpts...)
 	if err != nil {
 		return nil, err
@@ -101,23 +115,45 @@ func (s *Server) Ready() bool { return s.server.Ready() }
 
 // --- connection auth state ---
 
-func (s *Server) markAuthed(connID int) {
+func (s *Server) beginBind(connID, requestID int) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.authed[connID] = struct{}{}
+	// gldap dispatches requests concurrently; an older bind must not overwrite
+	// a newer bind even if its handler starts or finishes later.
+	if current, ok := s.auth[connID]; ok && current.requestID >= requestID {
+		return false
+	}
+	s.auth[connID] = bindState{requestID: requestID}
+	return true
 }
 
-func (s *Server) removeAuthed(connID int) {
+func (s *Server) completeBind(connID, requestID int, username string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.authed, connID)
+	current, ok := s.auth[connID]
+	if !ok || current.requestID != requestID {
+		return false
+	}
+	s.auth[connID] = bindState{requestID: requestID, username: username}
+	return true
+}
+
+func (s *Server) removeAuth(connID int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.auth, connID)
 }
 
 func (s *Server) isAuthed(connID int) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, ok := s.authed[connID]
-	return ok
+	return s.auth[connID].username != ""
+}
+
+func (s *Server) canWrite(connID int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writeUsername != "" && s.auth[connID].username == s.writeUsername
 }
 
 // --- handlers ---
@@ -126,6 +162,9 @@ func (s *Server) bind(w *gldap.ResponseWriter, r *gldap.Request) {
 	resp := r.NewBindResponse(gldap.WithResponseCode(gldap.ResultInvalidCredentials))
 	defer func() { _ = w.Write(resp) }()
 
+	if !s.beginBind(r.ConnectionID(), r.ID) {
+		return
+	}
 	m, err := r.GetSimpleBindMessage()
 	if err != nil {
 		s.logger.Debug("ldap bind: malformed request", "conn", r.ConnectionID(), "err", err)
@@ -159,7 +198,9 @@ func (s *Server) bind(w *gldap.ResponseWriter, r *gldap.Request) {
 		}
 		return
 	}
-	s.markAuthed(r.ConnectionID())
+	if !s.completeBind(r.ConnectionID(), r.ID, username) {
+		return
+	}
 	resp.SetResultCode(gldap.ResultSuccess)
 }
 
@@ -557,7 +598,7 @@ func (s *Server) add(w *gldap.ResponseWriter, r *gldap.Request) {
 	)
 	defer func() { _ = w.Write(resp) }()
 
-	if !s.isAuthed(r.ConnectionID()) {
+	if !s.canWrite(r.ConnectionID()) {
 		return
 	}
 	m, err := r.GetAddMessage()
@@ -587,7 +628,7 @@ func (s *Server) modify(w *gldap.ResponseWriter, r *gldap.Request) {
 	resp := r.NewModifyResponse(gldap.WithResponseCode(gldap.ResultInsufficientAccessRights))
 	defer func() { _ = w.Write(resp) }()
 
-	if !s.isAuthed(r.ConnectionID()) {
+	if !s.canWrite(r.ConnectionID()) {
 		return
 	}
 	m, err := r.GetModifyMessage()
@@ -673,7 +714,7 @@ func (s *Server) delete(w *gldap.ResponseWriter, r *gldap.Request) {
 	)
 	defer func() { _ = w.Write(resp) }()
 
-	if !s.isAuthed(r.ConnectionID()) {
+	if !s.canWrite(r.ConnectionID()) {
 		return
 	}
 	m, err := r.GetDeleteMessage()

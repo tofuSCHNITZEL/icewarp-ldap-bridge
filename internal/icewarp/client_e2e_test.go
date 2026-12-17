@@ -17,8 +17,8 @@ import (
 //
 //	go test -tags e2e_icewarp ./internal/icewarp/...
 //
-// Connection details default to the dev stack (reachable as icewarp:80 from the
-// devcontainer) and are overridable via ICEWARP_* env vars.
+// Connection details are overridable via ICEWARP_* env vars. The endpoint must
+// use HTTPS with a certificate trusted by the test environment.
 //
 // The bad-credentials bind path is intentionally NOT exercised: it is tarpitted
 // ~25-30s server-side. The disabled-account path (immediate) is used instead to
@@ -33,7 +33,7 @@ func env(key, fallback string) string {
 
 func newClient(t *testing.T) (*icewarp.Client, string) {
 	t.Helper()
-	endpoint := env("ICEWARP_URL", "http://icewarp:80/icewarpapi/")
+	endpoint := env("ICEWARP_URL", "https://icewarp/icewarpapi/")
 	email := env("ICEWARP_ADMIN_EMAIL", "admin@icewarp.local")
 	domain := env("ICEWARP_DOMAIN", "icewarp.local")
 	// The admin password has no default — it's the same credential the bridge
@@ -42,7 +42,11 @@ func newClient(t *testing.T) (*icewarp.Client, string) {
 	if password == "" {
 		t.Skip("set ICEWARP_ADMIN_PASSWORD (e.g. `set -a; source .env; set +a`) to run the IceWarp client e2e")
 	}
-	return icewarp.NewClient(endpoint, email, password), domain
+	client, err := icewarp.NewClient(endpoint, email, password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client, domain
 }
 
 // withTimeout returns a context for the fast admin commands.
